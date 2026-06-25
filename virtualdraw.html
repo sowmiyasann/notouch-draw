@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Air Draw — Draw with your hand</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #111; font-family: system-ui, sans-serif; color: #f0f0f0; overflow: hidden; height: 100vh; display: flex; flex-direction: column; }
+
+  #toolbar {
+    display: flex; align-items: center; gap: 10px; padding: 10px 16px;
+    background: rgba(255,255,255,0.06); border-bottom: 1px solid rgba(255,255,255,0.1);
+    flex-wrap: wrap; z-index: 10; flex-shrink: 0;
+  }
+  .color-dot {
+    width: 24px; height: 24px; border-radius: 50%; cursor: pointer;
+    border: 2px solid transparent; transition: border-color 0.15s, transform 0.1s; flex-shrink: 0;
+  }
+  .color-dot.active { border-color: #fff; transform: scale(1.25); }
+  .tool-btn {
+    font-size: 13px; font-weight: 500; padding: 5px 12px;
+    border-radius: 8px; border: 1px solid rgba(255,255,255,0.2);
+    background: transparent; cursor: pointer; color: #f0f0f0; white-space: nowrap;
+    transition: background 0.1s;
+  }
+  .tool-btn:hover { background: rgba(255,255,255,0.12); }
+  .tool-btn.active { background: rgba(255,255,255,0.18); border-color: rgba(255,255,255,0.5); }
+  .sep { width: 1px; height: 28px; background: rgba(255,255,255,0.15); margin: 0 2px; }
+  #sizeSlider { width: 80px; accent-color: #E24B4A; }
+  #sizeLabel { font-size: 12px; color: rgba(255,255,255,0.5); min-width: 28px; }
+
+  #stage {
+    position: relative; flex: 1; overflow: hidden;
+  }
+
+  #webcam {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: cover; transform: scaleX(-1); opacity: 0.35;
+  }
+  #drawCanvas {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+  }
+  #overlayCanvas {
+    position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;
+  }
+
+  #status {
+    position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%);
+    background: rgba(0,0,0,0.6); padding: 6px 16px; border-radius: 20px;
+    font-size: 13px; color: rgba(255,255,255,0.8); pointer-events: none;
+    backdrop-filter: blur(4px); white-space: nowrap;
+  }
+
+  #gesture-indicator {
+    position: absolute; top: 16px; right: 16px;
+    font-size: 28px; pointer-events: none; transition: opacity 0.2s;
+  }
+
+  #loading-overlay {
+    position: absolute; inset: 0; background: #111;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px;
+    z-index: 20;
+  }
+  #loading-overlay p { font-size: 15px; color: rgba(255,255,255,0.6); }
+  .spinner {
+    width: 40px; height: 40px; border: 3px solid rgba(255,255,255,0.1);
+    border-top-color: #E24B4A; border-radius: 50%; animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  #legend {
+    position: absolute; bottom: 52px; left: 16px;
+    font-size: 12px; color: rgba(255,255,255,0.45); line-height: 1.8; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+
+<div id="toolbar">
+  <div id="colors" style="display:flex;gap:6px;align-items:center;"></div>
+  <div class="sep"></div>
+  <button class="tool-btn active" id="btn-pen" onclick="setTool('pen')">✏️ Pen</button>
+  <button class="tool-btn" id="btn-erase" onclick="setTool('erase')">🧹 Erase</button>
+  <div class="sep"></div>
+  <input type="range" id="sizeSlider" min="2" max="40" value="8" step="1" oninput="setBrush(this.value)">
+  <span id="sizeLabel">8px</span>
+  <div class="sep"></div>
+  <button class="tool-btn" onclick="clearDraw()">🗑 Clear</button>
+  <button class="tool-btn" onclick="saveDraw()">💾 Save</button>
+</div>
+
+<div id="stage">
+  <video id="webcam" autoplay playsinline muted></video>
+  <canvas id="drawCanvas"></canvas>
+  <canvas id="overlayCanvas"></canvas>
+  <div id="loading-overlay">
+    <div class="spinner"></div>
+    <p id="loading-text">Starting camera…</p>
+  </div>
+  <div id="status">☝️ Raise one finger to draw &nbsp;|&nbsp; ✌️ Two fingers to pause</div>
+  <div id="gesture-indicator"></div>
+  <div id="legend">
+    ☝️ Index finger up = draw<br>
+    ✌️ Two fingers up = pause / move<br>
+    ✊ Fist = erase
+  </div>
+</div>
+
+<!-- MediaPipe Hands via CDN -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+<script>
+const palette = ['#E24B4A','#D85A30','#D4537E','#534AB7','#185FA5','#1D9E75','#639922','#EF9F27','#ffffff'];
+let currentColor = '#E24B4A';
+let brushSize = 8;
+let tool = 'pen';
+
+// Build color palette
+const colorsEl = document.getElementById('colors');
+palette.forEach(c => {
+  const d = document.createElement('div');
+  d.className = 'color-dot' + (c === currentColor ? ' active' : '');
+  d.style.background = c;
+  if (c === '#ffffff') d.style.border = '2px solid rgba(255,255,255,0.4)';
+  d.onclick = () => {
+    currentColor = c; tool = 'pen';
+    setActiveBtn('btn-pen');
+    document.querySelectorAll('.color-dot').forEach(x => x.classList.remove('active'));
+    d.classList.add('active');
+  };
+  colorsEl.appendChild(d);
+});
+
+function setTool(t) {
+  tool = t;
+  setActiveBtn(t === 'pen' ? 'btn-pen' : 'btn-erase');
+}
+function setActiveBtn(id) {
+  ['btn-pen','btn-erase'].forEach(b => document.getElementById(b).classList.remove('active'));
+  document.getElementById(id).classList.add('active');
+}
+function setBrush(v) { brushSize = parseInt(v); document.getElementById('sizeLabel').textContent = v + 'px'; }
+function clearDraw() { dctx.clearRect(0, 0, dc.width, dc.height); }
+function saveDraw() {
+  const out = document.createElement('canvas');
+  out.width = dc.width; out.height = dc.height;
+  const c = out.getContext('2d');
+  c.fillStyle = '#111'; c.fillRect(0,0,out.width,out.height);
+  c.drawImage(dc, 0, 0);
+  const a = document.createElement('a');
+  a.download = 'air-drawing.png'; a.href = out.toDataURL(); a.click();
+}
+
+// Canvas setup
+const dc = document.getElementById('drawCanvas');
+const dctx = dc.getContext('2d');
+const oc = document.getElementById('overlayCanvas');
+const octx = oc.getContext('2d');
+
+function resizeCanvases() {
+  const stage = document.getElementById('stage');
+  dc.width = oc.width = stage.clientWidth;
+  dc.height = oc.height = stage.clientHeight;
+}
+window.addEventListener('resize', resizeCanvases);
+resizeCanvases();
+
+// Drawing state
+let prevX = null, prevY = null;
+let isDrawing = false;
+const gestureEl = document.getElementById('gesture-indicator');
+const statusEl = document.getElementById('status');
+
+function countExtendedFingers(lm) {
+  // Tips: thumb=4, index=8, middle=12, ring=16, pinky=20
+  // Base knuckles: 3,7,11,15,19
+  let count = 0;
+  const tips =   [8, 12, 16, 20];
+  const bases =  [6, 10, 14, 18];
+  for (let i = 0; i < 4; i++) {
+    if (lm[tips[i]].y < lm[bases[i]].y) count++;
+  }
+  return count;
+}
+
+function onResults(results) {
+  // clear overlay
+  octx.clearRect(0, 0, oc.width, oc.height);
+
+  if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+    prevX = null; prevY = null; isDrawing = false;
+    gestureEl.textContent = '';
+    return;
+  }
+
+  const lm = results.multiHandLandmarks[0];
+  const ext = countExtendedFingers(lm);
+
+  // Mirror x because video is flipped
+  const tipX = (1 - lm[8].x) * oc.width;
+  const tipY = lm[8].y * oc.height;
+
+  // Draw fingertip cursor
+  octx.beginPath();
+  octx.arc(tipX, tipY, brushSize / 2 + 4, 0, Math.PI * 2);
+  octx.strokeStyle = tool === 'erase' ? 'rgba(255,255,255,0.6)' : currentColor;
+  octx.lineWidth = 2;
+  octx.stroke();
+
+  // Draw hand skeleton (subtle)
+  const connections = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+  octx.strokeStyle = 'rgba(255,255,255,0.18)';
+  octx.lineWidth = 1;
+  connections.forEach(([a,b]) => {
+    octx.beginPath();
+    octx.moveTo((1-lm[a].x)*oc.width, lm[a].y*oc.height);
+    octx.lineTo((1-lm[b].x)*oc.width, lm[b].y*oc.height);
+    octx.stroke();
+  });
+
+  if (ext === 1) {
+    // Index only → draw
+    gestureEl.textContent = '☝️';
+    isDrawing = true;
+    if (prevX !== null) {
+      if (tool === 'erase') {
+        dctx.save();
+        dctx.globalCompositeOperation = 'destination-out';
+        dctx.lineWidth = brushSize * 4;
+        dctx.lineCap = 'round';
+        dctx.lineJoin = 'round';
+        dctx.beginPath();
+        dctx.moveTo(prevX, prevY);
+        dctx.lineTo(tipX, tipY);
+        dctx.stroke();
+        dctx.restore();
+      } else {
+        dctx.globalCompositeOperation = 'source-over';
+        dctx.strokeStyle = currentColor;
+        dctx.lineWidth = brushSize;
+        dctx.lineCap = 'round';
+        dctx.lineJoin = 'round';
+        dctx.beginPath();
+        dctx.moveTo(prevX, prevY);
+        dctx.lineTo(tipX, tipY);
+        dctx.stroke();
+      }
+    }
+    prevX = tipX; prevY = tipY;
+
+  } else if (ext === 0) {
+    // Fist → erase
+    gestureEl.textContent = '✊';
+    const fx = (1 - lm[9].x) * oc.width;
+    const fy = lm[9].y * oc.height;
+    dctx.save();
+    dctx.globalCompositeOperation = 'destination-out';
+    dctx.beginPath();
+    dctx.arc(fx, fy, brushSize * 4, 0, Math.PI * 2);
+    dctx.fill();
+    dctx.restore();
+    prevX = null; prevY = null; isDrawing = false;
+
+  } else {
+    // 2+ fingers → pause / move
+    gestureEl.textContent = ext === 2 ? '✌️' : '🖐️';
+    prevX = null; prevY = null; isDrawing = false;
+  }
+}
+
+// Init MediaPipe
+async function init() {
+  const loadingText = document.getElementById('loading-text');
+  const loadingOverlay = document.getElementById('loading-overlay');
+
+  try {
+    const video = document.getElementById('webcam');
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: 'user' } });
+    video.srcObject = stream;
+
+    loadingText.textContent = 'Loading hand tracking…';
+
+    const hands = new Hands({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}` });
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.7,
+      minTrackingConfidence: 0.6
+    });
+    hands.onResults(onResults);
+
+    const camera = new Camera(video, {
+      onFrame: async () => { await hands.send({ image: video }); },
+      width: 1280, height: 720
+    });
+
+    await camera.start();
+    loadingOverlay.style.display = 'none';
+
+  } catch (err) {
+    loadingText.textContent = '⚠️ ' + (err.name === 'NotAllowedError'
+      ? 'Camera permission denied. Please allow camera access and reload.'
+      : 'Could not start camera: ' + err.message);
+    document.querySelector('.spinner').style.display = 'none';
+  }
+}
+
+init();
+</script>
+</body>
+</html>
